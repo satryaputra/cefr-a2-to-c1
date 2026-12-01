@@ -12,6 +12,9 @@ import {
   Moon,
   Monitor,
   Check,
+  Cloud,
+  Copy,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   AppState,
@@ -36,6 +39,7 @@ import {
   type ParsedBackupResult,
 } from '../importExport/backup';
 import { getLocalDateKey } from '../storage/state';
+import { isValidSyncId } from '../cloud/sync';
 import { VoiceSettingsPanel } from './VoiceSettingsPanel';
 import { DecksView } from './DecksView';
 import { AddImportView } from './AddImportView';
@@ -67,6 +71,15 @@ interface SettingsViewProps {
   onImportCards: (cards: VocabCard[], newDeckTitle?: string) => void;
   onRestoreState: (restoredState: AppState) => void;
   onResetProgress: () => void;
+  syncEnabled: boolean;
+  syncId: string;
+  syncLastSynced: string | null;
+  syncError: string | null;
+  syncing: boolean;
+  syncConfigured: boolean | null;
+  onToggleSync: (enabled: boolean) => void;
+  onSyncNow: () => void;
+  onSetSyncId: (syncId: string) => void;
   onNotify: (tone: 'success' | 'info' | 'error', text: string) => void;
 }
 
@@ -162,12 +175,44 @@ export function SettingsView({
   onImportCards,
   onRestoreState,
   onResetProgress,
+  syncEnabled,
+  syncId,
+  syncLastSynced,
+  syncError,
+  syncing,
+  syncConfigured,
+  onToggleSync,
+  onSyncNow,
+  onSetSyncId,
   onNotify,
 }: SettingsViewProps) {
   const tabRefs = useRef<Partial<Record<SettingsSectionId, HTMLButtonElement | null>>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [pendingBackup, setPendingBackup] = useState<ParsedBackupResult | null>(null);
   const [confirmingReset, setConfirmingReset] = useState(false);
+  const [syncCodeInput, setSyncCodeInput] = useState('');
+  const [syncCodeCopied, setSyncCodeCopied] = useState(false);
+
+  const handleCopySyncId = async () => {
+    try {
+      await navigator.clipboard.writeText(syncId);
+      setSyncCodeCopied(true);
+      window.setTimeout(() => setSyncCodeCopied(false), 2000);
+      onNotify('success', 'Kode sinkronisasi disalin.');
+    } catch {
+      onNotify('error', 'Gagal menyalin kode. Salin manual dari kolom kode.');
+    }
+  };
+
+  const handleConnectSyncId = () => {
+    const trimmed = syncCodeInput.trim();
+    if (!isValidSyncId(trimmed)) {
+      onNotify('error', 'Kode sinkronisasi tidak valid (8–64 karakter huruf, angka, - atau _).');
+      return;
+    }
+    onSetSyncId(trimmed);
+    setSyncCodeInput('');
+  };
 
   const handleExportBackup = () => {
     const now = new Date();
@@ -562,6 +607,154 @@ export function SettingsView({
           )}
 
           {activeSection === 'data' && (
+            <>
+            <section className="paper-card min-w-0 rounded-[24px] p-[clamp(12px,3.5vw,1.5rem)] space-y-4 break-words animate-card-reveal">
+              <div className="flex items-start gap-3 min-w-0">
+                <div
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    color: 'var(--accent-text)',
+                  }}
+                >
+                  <Cloud className="h-5 w-5" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-base font-bold">Cloud Sync (Cloudflare D1 — Free Plan)</h2>
+                  <p className="text-xs mt-0.5 text-pretty" style={{ color: 'var(--text-secondary)' }}>
+                    Simpan progres FSRS, sesi harian, setelan, dan kartu kustom ke Cloudflare D1
+                    agar tetap ada saat ganti perangkat. Tanpa akun dan tanpa biaya (free plan).
+                    Saat offline, aplikasi tetap jalan dari penyimpanan lokal di perangkat ini.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                <span className="text-sm font-semibold">Aktifkan Cloud Sync</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={syncEnabled}
+                  aria-label="Aktifkan Cloud Sync"
+                  onClick={() => onToggleSync(!syncEnabled)}
+                  className="inline-flex min-h-9 items-center rounded-full px-3 py-1.5 text-xs font-semibold"
+                  style={{
+                    backgroundColor: syncEnabled ? 'var(--accent-solid)' : 'var(--bg-subtle)',
+                    color: syncEnabled ? 'var(--text-on-accent)' : 'var(--text-secondary)',
+                    border: '1px solid var(--border-strong)',
+                  }}
+                >
+                  {syncEnabled ? 'Aktif' : 'Nonaktif'}
+                </button>
+              </div>
+
+              {syncEnabled && (
+                <div className="space-y-3 min-w-0">
+                  <div>
+                    <label htmlFor="sync-code" className="text-xs font-semibold">
+                      Kode sinkronisasi perangkat ini
+                    </label>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 min-w-0">
+                      <code
+                        id="sync-code"
+                        className="min-w-0 flex-1 break-all rounded-xl px-3 py-2 text-xs"
+                        style={{
+                          backgroundColor: 'var(--bg-subtle)',
+                          border: '1px solid var(--border-strong)',
+                        }}
+                      >
+                        {syncId}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={handleCopySyncId}
+                        className="inline-flex min-h-11 sm:min-h-9 shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold"
+                        style={{
+                          backgroundColor: 'var(--bg-subtle)',
+                          border: '1px solid var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        {syncCodeCopied ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+                        <span>{syncCodeCopied ? 'Disalin' : 'Salin Kode'}</span>
+                      </button>
+                    </div>
+                    <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+                      Siapa pun yang memegang kode ini bisa membaca data ini — perlakukan seperti kata sandi dan hanya bagikan ke perangkat Anda sendiri.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label htmlFor="sync-code-input" className="text-xs font-semibold">
+                      Pindah perangkat — tempel kode dari perangkat lain
+                    </label>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 min-w-0">
+                      <input
+                        id="sync-code-input"
+                        type="text"
+                        value={syncCodeInput}
+                        onChange={(e) => setSyncCodeInput(e.target.value)}
+                        placeholder="Tempel kode sinkronisasi"
+                        autoComplete="off"
+                        className="min-w-0 flex-1 rounded-xl px-3 py-2 text-sm"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          border: '1px solid var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={handleConnectSyncId}
+                        disabled={!syncCodeInput.trim()}
+                        className="inline-flex min-h-11 sm:min-h-9 shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--accent-solid)',
+                          color: 'var(--text-on-accent)',
+                        }}
+                      >
+                        Hubungkan
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <button
+                      type="button"
+                      onClick={onSyncNow}
+                      disabled={syncing}
+                      className="inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--bg-subtle)',
+                        border: '1px solid var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>{syncing ? 'Menyinkronkan…' : 'Sinkron Sekarang'}</span>
+                    </button>
+                    <span className="text-xs min-w-0" style={{ color: 'var(--text-muted)' }}>
+                      {syncLastSynced
+                        ? `Terakhir sinkron: ${new Date(syncLastSynced).toLocaleString('id-ID')}`
+                        : 'Belum pernah disinkronkan.'}
+                      {syncConfigured === false ? ' Server D1 belum dikonfigurasi.' : ''}
+                    </span>
+                  </div>
+
+                  {syncError && (
+                    <p className="text-xs" style={{ color: 'var(--rate-again-text)' }}>
+                      Sinkronisasi gagal: {syncError} Data tetap tersimpan lokal.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {!syncEnabled && (
+                <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  Cloud Sync nonaktif — data hanya tersimpan di browser ini. Aktifkan untuk menyinkronkan ke Cloudflare D1.
+                </p>
+              )}
+            </section>
             <section className="paper-card min-w-0 rounded-[24px] p-[clamp(12px,3.5vw,1.5rem)] space-y-4 break-words animate-card-reveal">
               <div className="flex items-start gap-3 min-w-0">
                 <div
@@ -717,6 +910,7 @@ export function SettingsView({
                 )}
               </div>
             </section>
+            </>
           )}
         </div>
       </div>

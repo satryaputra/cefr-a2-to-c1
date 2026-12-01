@@ -310,4 +310,267 @@ describe('Cloudflare Worker (handleWorkerFetch)', () => {
       expect(env.ASSETS.fetch).toHaveBeenCalledWith(req);
     });
   });
+
+  describe('Cloud Sync (D1) — /api/sync/*', () => {
+    const SYNC_ID = '550e8400-e29b-41d4-a716-446655440000';
+
+    function createMockD1() {
+      const rows = new Map<string, { state_json: string; updated_at: string; schema_version: number }>();
+      const db = {
+        rows,
+        prepare(sql: string) {
+          let bound: unknown[] = [];
+          const stmt = {
+            bind(...values: unknown[]) {
+              bound = values;
+              return stmt;
+            },
+            async first<T>() {
+              if (/FROM sync_states/i.test(sql)) {
+                return (rows.get(String(bound[0])) ?? null) as T | null;
+              }
+              return null as T | null;
+            },
+            async run() {
+              if (/INSERT INTO sync_states/i.test(sql)) {
+                rows.set(String(bound[0]), {
+                  state_json: String(bound[1]),
+                  updated_at: String(bound[2]),
+                  schema_version: 1,
+                });
+              }
+              return { success: true };
+            },
+          };
+          return stmt;
+        },
+      };
+      return db;
+    }
+
+    function validState() {
+      return {
+        schemaVersion: 1,
+        settings: {
+          phaseId: 'phase-1',
+          activeDeckIds: ['fondasi'],
+          dailyNewLimit: 10,
+          showIndonesianHint: true,
+          accent: 'en-US',
+          speechRate: 1.0,
+          ttsProvider: 'browser',
+          elevenLabs: { modelId: 'eleven_flash_v2_5', ukVoiceId: 'v-uk', usVoiceId: 'v-us', customProxyUrl: '' },
+          theme: 'light',
+        },
+        customDecks: [],
+        customCards: [],
+        progress: {
+          'card-1': {
+            due: '2026-12-02T00:00:00.000Z',
+            stability: 2.5,
+            difficulty: 5,
+            elapsed_days: 1,
+            scheduled_days: 1,
+            learning_steps: 0,
+            reps: 3,
+            lapses: 0,
+            state: 2,
+            last_review: '2026-12-01T04:00:00.000Z',
+          },
+        },
+        dailyActivity: {
+          '2026-12-01': {
+            dateKey: '2026-12-01',
+            reviews: 5,
+            newStudied: 2,
+            againCount: 0,
+            hardCount: 1,
+            goodCount: 3,
+            easyCount: 1,
+            extraNewGranted: 0,
+          },
+        },
+        reviewHistory: [],
+        dailyStudy: {
+          dateKey: '2026-12-01',
+          pairedIds: ['card-1', 'card-2'],
+          practiceIds: ['card-1'],
+          listenedIds: ['card-1'],
+          answeredIds: ['card-1'],
+        },
+      };
+    }
+
+    it('GET /api/sync/status reports configured from the DB binding', async () => {
+      const withDb = createEnv({ DB: createMockD1() as unknown as WorkerEnv['DB'] });
+      const res = await handleWorkerFetch(new Request('https://app.example.com/api/sync/status'), withDb);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        provider: 'cloudflare-d1',
+        configured: true,
+        freePlan: true,
+      });
+
+      const withoutDb = createEnv();
+      const res2 = await handleWorkerFetch(new Request('https://app.example.com/api/sync/status'), withoutDb);
+      expect(res2.status).toBe(200);
+      expect((await res2.json()).configured).toBe(false);
+    });
+
+    it('GET /api/sync/status returns 405 for non-GET', async () => {
+      const env = createEnv({ DB: createMockD1() as unknown as WorkerEnv['DB'] });
+      const res = await handleWorkerFetch(
+        new Request('https://app.example.com/api/sync/status', { method: 'POST' }),
+        env
+      );
+      expect(res.status).toBe(405);
+    });
+
+    it('GET /api/sync/state returns 404 before any PUT, 400 for bad syncId, 503 without DB', async () => {
+      const env = createEnv({ DB: createMockD1() as unknown as WorkerEnv['DB'] });
+      const missing = await handleWorkerFetch(
+        new Request(`https://app.example.com/api/sync/state?syncId=${SYNC_ID}`),
+        env
+      );
+      expect(missing.status).toBe(404);
+      expect((await missing.json()).code).toBe('not_found');
+
+      const badId = await handleWorkerFetch(
+        new Request('https://app.example.com/api/sync/state?syncId=bad!'),
+        env
+      );
+      expect(badId.status).toBe(400);
+
+      const noDb = createEnv();
+      const unavailable = await handleWorkerFetch(
+        new Request(`https://app.example.com/api/sync/state?syncId=${SYNC_ID}`),
+        noDb
+      );
+      expect(unavailable.status).toBe(503);
+      expect((await unavailable.json()).code).toBe('sync_unavailable');
+    });
+
+    it('PUT then GET round-trips the full AppState including dailyStudy', async () => {
+      const env = createEnv({ DB: createMockD1() as unknown as WorkerEnv['DB'] });
+      const state = validState();
+      const put = await handleWorkerFetch(
+        new Request('https://app.example.com/api/sync/state', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ syncId: SYNC_ID, state, updatedAt: '2026-12-01T04:20:00.000Z' }),
+        }),
+        env
+      );
+      expect(put.status).toBe(200);
+      expect(await put.json()).toEqual({ syncId: SYNC_ID, updatedAt: '2026-12-01T04:20:00.000Z' });
+
+      const got = await handleWorkerFetch(
+        new Request(`https://app.example.com/api/sync/state?syncId=${SYNC_ID}`),
+        env
+      );
+      expect(got.status).toBe(200);
+      const payload = (await got.json()) as { state: typeof state; updatedAt: string };
+      expect(payload.updatedAt).toBe('2026-12-01T04:20:00.000Z');
+      expect(payload.state.dailyStudy).toEqual(state.dailyStudy);
+      expect(payload.state.progress).toEqual(state.progress);
+      expect(payload.state.dailyActivity).toEqual(state.dailyActivity);
+    });
+
+    it('PUT overwrites (last-write-wins) on a second PUT', async () => {
+      const env = createEnv({ DB: createMockD1() as unknown as WorkerEnv['DB'] });
+      const put = (updatedAt: string, reviews: number) =>
+        handleWorkerFetch(
+          new Request('https://app.example.com/api/sync/state', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              syncId: SYNC_ID,
+              state: {
+                ...validState(),
+                dailyActivity: {
+                  '2026-12-01': { ...validState().dailyActivity['2026-12-01'], reviews },
+                },
+              },
+              updatedAt,
+            }),
+          }),
+          env
+        );
+      expect((await put('2026-12-01T04:20:00.000Z', 5)).status).toBe(200);
+      expect((await put('2026-12-01T04:25:00.000Z', 9)).status).toBe(200);
+      const got = await handleWorkerFetch(
+        new Request(`https://app.example.com/api/sync/state?syncId=${SYNC_ID}`),
+        env
+      );
+      const payload = (await got.json()) as { state: { dailyActivity: Record<string, { reviews: number }> } };
+      expect(payload.state.dailyActivity['2026-12-01'].reviews).toBe(9);
+    });
+
+    it('PUT returns 400 for invalid JSON, bad syncId, or invalid state', async () => {
+      const env = createEnv({ DB: createMockD1() as unknown as WorkerEnv['DB'] });
+      const badJson = await handleWorkerFetch(
+        new Request('https://app.example.com/api/sync/state', {
+          method: 'PUT',
+          body: '{not json',
+        }),
+        env
+      );
+      expect(badJson.status).toBe(400);
+
+      const badId = await handleWorkerFetch(
+        new Request('https://app.example.com/api/sync/state', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ syncId: 'x', state: validState() }),
+        }),
+        env
+      );
+      expect(badId.status).toBe(400);
+
+      const badState = await handleWorkerFetch(
+        new Request('https://app.example.com/api/sync/state', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ syncId: SYNC_ID, state: { schemaVersion: 2, settings: {} } }),
+        }),
+        env
+      );
+      expect(badState.status).toBe(400);
+      expect((await badState.json()).code).toBe('bad_request');
+    });
+
+    it('PUT rejects cross-origin requests with 403 and oversized bodies with 413', async () => {
+      const env = createEnv({ DB: createMockD1() as unknown as WorkerEnv['DB'] });
+      const cross = await handleWorkerFetch(
+        new Request('https://app.example.com/api/sync/state', {
+          method: 'PUT',
+          headers: { Origin: 'https://evil.example.com', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ syncId: SYNC_ID, state: validState() }),
+        }),
+        env
+      );
+      expect(cross.status).toBe(403);
+      expect((await cross.json()).code).toBe('forbidden_origin');
+
+      const hugeState = { ...validState(), customCards: [{ id: 'x', filler: 'a'.repeat(1_100_000) }] };
+      const huge = await handleWorkerFetch(
+        new Request('https://app.example.com/api/sync/state', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ syncId: SYNC_ID, state: hugeState }),
+        }),
+        env
+      );
+      expect(huge.status).toBe(413);
+    });
+
+    it('DELETE on /api/sync/state returns 405', async () => {
+      const env = createEnv({ DB: createMockD1() as unknown as WorkerEnv['DB'] });
+      const res = await handleWorkerFetch(
+        new Request('https://app.example.com/api/sync/state', { method: 'DELETE' }),
+        env
+      );
+      expect(res.status).toBe(405);
+    });
+  });
 });

@@ -29,6 +29,20 @@ import {
   saveAppState,
 } from './storage/state';
 import {
+  fetchSyncState,
+  getOrCreateSyncId,
+  getSyncMeta,
+  getSyncStatus,
+  isNewerThan,
+  isSyncEnabled,
+  pushSyncState,
+  setSyncEnabled,
+  setSyncId,
+  setSyncMeta,
+  SyncError,
+  type SyncMeta,
+} from './cloud/sync';
+import {
   calculateProgressStats,
   grantExtraNewCards,
 } from './srs/engine';
@@ -64,6 +78,24 @@ export default function App() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const firstThemeSyncRef = useRef(true);
+
+  // --- Cloud Sync (Cloudflare D1, free plan) — issue #1, opt-in ------------
+  // localStorage stays the source of truth offline; the cloud is only a
+  // second copy keyed by a user-owned sync code. See src/cloud/sync.ts.
+  const [syncEnabled, setSyncEnabledState] = useState<boolean>(() => isSyncEnabled());
+  const [syncId, setSyncIdState] = useState<string>(() => getOrCreateSyncId());
+  const [syncInfo, setSyncInfo] = useState<{
+    lastSynced: string | null;
+    error: string | null;
+    syncing: boolean;
+    configured: boolean | null;
+  }>({ lastSynced: null, error: null, syncing: false, configured: null });
+  const syncEnabledRef = useRef(syncEnabled);
+  const stateRef = useRef(state);
+  const lastSyncedJsonRef = useRef<string | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
+  const pullDoneRef = useRef(false);
+  const pullAttemptedRef = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -115,7 +147,166 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  useEffect(() => {
+    syncEnabledRef.current = syncEnabled;
+  }, [syncEnabled]);
+
+  // Initial cloud pull (once): only when sync is enabled. If the cloud copy
+  // is newer than the last synced timestamp, it replaces local state.
+  // Offline / server errors are swallowed here — localStorage keeps working.
+  useEffect(() => {
+    if (pullAttemptedRef.current) return;
+    pullAttemptedRef.current = true;
+    if (!isSyncEnabled()) {
+      pullDoneRef.current = true;
+      return;
+    }
+    let active = true;
+    void (async () => {
+      try {
+        const status = await getSyncStatus();
+        if (!active) return;
+        setSyncInfo((prev) => ({ ...prev, configured: status.configured }));
+        if (!status.configured) {
+          setSyncInfo((prev) => ({
+            ...prev,
+            error: 'Cloud Sync belum dikonfigurasi di server (D1).',
+          }));
+          return;
+        }
+        const code = getOrCreateSyncId();
+        const cloud = await fetchSyncState(code);
+        if (!active || !cloud) return;
+        const meta = getSyncMeta();
+        if (isNewerThan(cloud.updatedAt, meta?.updatedAt ?? null)) {
+          lastSyncedJsonRef.current = JSON.stringify(cloud.state);
+          setSyncMeta({ syncId: code, updatedAt: cloud.updatedAt });
+          setSyncInfo((prev) => ({ ...prev, lastSynced: cloud.updatedAt, error: null }));
+          setState(cloud.state);
+        }
+      } catch (err) {
+        if (!active) return;
+        setSyncInfo((prev) => ({
+          ...prev,
+          error: err instanceof Error ? err.message : 'Gagal mengambil data dari cloud.',
+        }));
+      } finally {
+        pullDoneRef.current = true;
+      }
+    })();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const syncNow = useCallback(async (): Promise<boolean> => {
+    const code = getOrCreateSyncId();
+    setSyncInfo((prev) => ({ ...prev, syncing: true, error: null }));
+    try {
+      const status = await getSyncStatus();
+      setSyncInfo((prev) => ({ ...prev, configured: status.configured }));
+      if (!status.configured) {
+        throw new SyncError('sync_unavailable', 'Cloud Sync belum dikonfigurasi di server (D1).', 503);
+      }
+      const current = stateRef.current;
+      const cloud = await fetchSyncState(code);
+      const meta = getSyncMeta();
+      if (cloud && isNewerThan(cloud.updatedAt, meta?.updatedAt ?? null)) {
+        // Cloud is newer — pull it (last-write-wins).
+        lastSyncedJsonRef.current = JSON.stringify(cloud.state);
+        setSyncMeta({ syncId: code, updatedAt: cloud.updatedAt });
+        setSyncInfo((prev) => ({ ...prev, lastSynced: cloud.updatedAt, syncing: false }));
+        setState(cloud.state);
+        return true;
+      }
+      const updatedAt = new Date().toISOString();
+      const pushed = await pushSyncState(code, current, globalThis.fetch, updatedAt);
+      const nextMeta: SyncMeta = { syncId: code, updatedAt: pushed.updatedAt };
+      setSyncMeta(nextMeta);
+      lastSyncedJsonRef.current = JSON.stringify(current);
+      setSyncInfo((prev) => ({ ...prev, lastSynced: pushed.updatedAt, syncing: false }));
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Sinkronisasi gagal.';
+      setSyncInfo((prev) => ({ ...prev, error: message, syncing: false }));
+      return false;
+    }
+  }, []);
+
+  const handleToggleSync = useCallback(
+    (enabled: boolean) => {
+      setSyncEnabled(enabled);
+      syncEnabledRef.current = enabled;
+      setSyncEnabledState(enabled);
+      if (enabled) {
+        void syncNow().then((ok) => {
+          notify(ok ? 'success' : 'error', ok ? 'Cloud Sync aktif. Data disinkronkan.' : 'Cloud Sync aktif, tetapi sinkronisasi gagal. Data tetap tersimpan lokal.');
+        });
+      } else {
+        notify('info', 'Cloud Sync dimatikan. Data tetap tersimpan di perangkat ini.');
+      }
+    },
+    [notify, syncNow]
+  );
+
+  const handleSetSyncId = useCallback(
+    (nextId: string) => {
+      if (!setSyncId(nextId)) {
+        notify('error', 'Kode sinkronisasi tidak valid (8–64 karakter huruf, angka, - atau _).');
+        return;
+      }
+      setSyncIdState(nextId);
+      lastSyncedJsonRef.current = null;
+      void syncNow().then((ok) => {
+        notify(ok ? 'success' : 'error', ok ? 'Kode sinkronisasi diganti dan data disinkronkan.' : 'Kode diganti, tetapi sinkronisasi gagal. Coba lagi nanti.');
+      });
+    },
+    [notify, syncNow]
+  );
+
+  const handleSyncNow = useCallback(() => {
+    void syncNow().then((ok) => {
+      notify(ok ? 'success' : 'error', ok ? 'Sinkronisasi selesai.' : 'Sinkronisasi gagal. Data tetap tersimpan lokal.');
+    });
+  }, [notify, syncNow]);
+
+  useEffect(() => {
     saveAppState(state);
+    // Debounced cloud push (only when enabled and the initial pull is done).
+    // Skipped when nothing changed since the last successful sync.
+    if (!syncEnabledRef.current || !pullDoneRef.current) return;
+    const json = JSON.stringify(state);
+    if (lastSyncedJsonRef.current === json) return;
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+    }
+    syncTimerRef.current = window.setTimeout(() => {
+      syncTimerRef.current = null;
+      const code = getOrCreateSyncId();
+      const updatedAt = new Date().toISOString();
+      void pushSyncState(code, state, globalThis.fetch, updatedAt)
+        .then((pushed) => {
+          setSyncMeta({ syncId: code, updatedAt: pushed.updatedAt });
+          lastSyncedJsonRef.current = json;
+          setSyncInfo((prev) => ({ ...prev, lastSynced: pushed.updatedAt, error: null }));
+        })
+        .catch((err: unknown) => {
+          setSyncInfo((prev) => ({
+            ...prev,
+            error: err instanceof Error ? err.message : 'Gagal menyimpan ke cloud.',
+          }));
+        });
+    }, 1500);
+    return () => {
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
+    };
   }, [state]);
 
   useEffect(() => {
@@ -548,6 +739,15 @@ export default function App() {
             onImportCards={handleImportCards}
             onRestoreState={handleRestoreState}
             onResetProgress={handleResetProgress}
+            syncEnabled={syncEnabled}
+            syncId={syncId}
+            syncLastSynced={syncInfo.lastSynced}
+            syncError={syncInfo.error}
+            syncing={syncInfo.syncing}
+            syncConfigured={syncInfo.configured}
+            onToggleSync={handleToggleSync}
+            onSyncNow={handleSyncNow}
+            onSetSyncId={handleSetSyncId}
             onNotify={notify}
           />
         )}
