@@ -12,10 +12,8 @@
     {
       "binding": "DB",
       "database_name": "cefr-a2-to-c1-sync",
-      "database_id": "0c6961e2-6c08-4366-a75d-810da4afdb4e"
+      "database_id": "0c6961e2-6c08-4366-a75d-810da4afdb4e",
+      "migrations_dir": "migrations"
     }
-  ],
-  "migrations": {
-    "dir": "migrations"
-  }
+  ]
 }
